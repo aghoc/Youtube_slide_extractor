@@ -8,6 +8,22 @@ YouTube Slide Extractor는 이런 발표 영상에서 슬라이드처럼 보이�
 
 발표 자료를 복습하거나, 기술 발표의 다이어그램을 참고하거나, 녹화된 강의/세미나에서 핵심 슬라이드만 빠르게 모아보고 싶을 때 쓰기 좋습니다.
 
+## 슬라이드 추출 과정
+
+```mermaid
+flowchart TD
+    URL["YouTube URL"] -->|기본 실행| Stream["yt-dlp · 영상 스트리밍"]
+    URL -->|--keep-video| File["원본 영상 다운로드 및 보관"]
+    Stream -->|파이프| Sample["FFmpeg · 기본 1초 간격으로 프레임 추출"]
+    Stream -.->|스트리밍 실패 시 한 번 재시도| Temp["임시 파일로 다운로드"]
+    Temp --> Sample
+    File --> Sample
+    Sample --> Check{"빈 화면이거나 직전 슬라이드와 비슷한가?"}
+    Check -->|예| Skip["현재 프레임 건너뛰기"]
+    Check -->|아니요| Save["슬라이드 JPEG 저장"]
+    Save -->|모든 프레임 검사 후| PDF["슬라이드를 PDF 한 개로 묶기"]
+```
+
 ## 주요 기능
 
 - YouTube 영상 스트리밍 및 자동 재시도
