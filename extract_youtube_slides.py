@@ -3,9 +3,9 @@
 
 Requires:
   - yt-dlp
-  - ffmpeg / ffprobe
+  - ffmpeg
 
-The script downloads one YouTube video, samples frames at a fixed interval,
+The script streams one YouTube video, samples frames at a fixed interval,
 removes near-duplicate frames with a simple perceptual hash, and writes a
 JPEG-backed PDF for quick review.
 """
@@ -13,23 +13,15 @@ JPEG-backed PDF for quick review.
 from __future__ import annotations
 
 import argparse
-import glob
+import math
 import shutil
 import struct
 import subprocess
+import sys
+from contextlib import contextmanager
 from pathlib import Path
-
-
-def run(cmd: list[str], *, capture: bool = False, echo: bool = True) -> subprocess.CompletedProcess:
-    if echo:
-        print("+ " + " ".join(cmd))
-    return subprocess.run(
-        cmd,
-        check=True,
-        text=False if capture else True,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-    )
+from tempfile import TemporaryDirectory
+from typing import BinaryIO, Iterator
 
 
 def require_tool(name: str) -> None:
@@ -38,153 +30,109 @@ def require_tool(name: str) -> None:
 
 
 def download_video(url: str, work_dir: Path, height: int) -> Path:
-    out_tpl = str(work_dir / "source.%(ext)s")
-    run(
-        [
-            "yt-dlp",
-            "--no-playlist",
-            "-f",
-            f"bv*[height<={height}]+ba/b[height<={height}]/best",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            out_tpl,
-            url,
-        ]
-    )
-
-    matches = sorted(glob.glob(str(work_dir / "source.*")))
-    videos = [Path(p) for p in matches if Path(p).suffix.lower() in {".mp4", ".mkv", ".webm"}]
-    if not videos:
-        raise SystemExit("Could not find downloaded video.")
-    return videos[0]
+    result = subprocess.run([
+        "yt-dlp", "--no-playlist", "--abort-on-unavailable-fragments",
+        "-f", f"bv*[height<={height}]+ba/b[height<={height}]/best",
+        "--merge-output-format", "mp4", "--print", "after_move:filepath",
+        "-o", str(work_dir / "source.%(ext)s"), "--", url,
+    ], check=True, text=True, stdout=subprocess.PIPE)
+    return Path(result.stdout.strip())
 
 
-def extract_interval_frames(video: Path, interval_dir: Path, interval: float, width: int) -> None:
-    interval_dir.mkdir(parents=True, exist_ok=True)
-    for existing in interval_dir.glob("*.jpg"):
-        existing.unlink()
-
-    vf = f"fps=1/{interval},scale={width}:-2"
-    run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-y",
-            "-i",
-            str(video),
-            "-vf",
-            vf,
-            "-q:v",
-            "2",
-            str(interval_dir / "sample_%05d.jpg"),
-        ]
-    )
+class StreamError(Exception):
+    pass
 
 
-def frame_time(path: Path) -> float:
-    try:
-        return float(path.stem.rsplit("_", 1)[1])
-    except (IndexError, ValueError):
-        return 0.0
+@contextmanager
+def pipe_output(cmd: list[str], stdin: BinaryIO | None = None) -> Iterator[BinaryIO]:
+    # Inherit stderr so neither producer can block on an unread error pipe.
+    with subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE) as proc:
+        if stdin is not None:
+            stdin.close()  # Only the child should retain the read end.
+        try:
+            yield proc.stdout
+            if proc.wait():
+                raise StreamError(f"{cmd[0]} exited with status {proc.returncode}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
-def extract_candidate_frames(video: Path, raw_dir: Path, interval: float, width: int) -> None:
-    extract_interval_frames(video, raw_dir, interval, width)
-
-
-def frame_hash(path: Path, hash_size: int) -> int:
-    proc = run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(path),
-            "-vf",
-            f"scale={hash_size}:{hash_size},format=gray",
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ],
-        capture=True,
-        echo=False,
-    )
-    pixels = proc.stdout
-    avg = sum(pixels) / len(pixels)
-    value = 0
-    for idx, pixel in enumerate(pixels):
-        if pixel >= avg:
-            value |= 1 << idx
-    return value
-
-
-def frame_stats(path: Path, stat_size: int) -> tuple[float, float]:
-    proc = run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(path),
-            "-vf",
-            f"scale={stat_size}:{stat_size},format=gray",
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ],
-        capture=True,
-        echo=False,
-    )
-    pixels = proc.stdout
-    avg = sum(pixels) / len(pixels)
-    variance = sum((pixel - avg) ** 2 for pixel in pixels) / len(pixels)
-    return avg, variance ** 0.5
-
-
-def is_blank_frame(path: Path, stat_size: int, brightness: float, stddev: float) -> bool:
-    avg, spread = frame_stats(path, stat_size)
-    return avg >= brightness and spread <= stddev
-
-
-def hamming_distance(a: int, b: int) -> int:
-    return (a ^ b).bit_count()
-
-
-def dedupe_frames(
-    raw_dir: Path,
-    slides_dir: Path,
-    distance: int,
-    hash_size: int,
-    blank_brightness: float,
-    blank_stddev: float,
-) -> list[Path]:
-    slides_dir.mkdir(parents=True, exist_ok=True)
-    for existing in slides_dir.glob("*.jpg"):
-        existing.unlink()
-
-    kept: list[Path] = []
-    last_hash: int | None = None
-    for frame in sorted(raw_dir.glob("*.jpg"), key=lambda item: (frame_time(item), item.name)):
-        if is_blank_frame(frame, hash_size, blank_brightness, blank_stddev):
+def jpeg_frames(stream: BinaryIO) -> Iterator[bytes]:
+    # FFmpeg's mpjpeg muxer prefixes each JPEG with its exact byte count.
+    while line := stream.readline():
+        if not line.lower().startswith(b"content-length:"):
             continue
+        length = int(line.split(b":", 1)[1])
+        if stream.readline().strip():
+            raise StreamError("Unexpected MJPEG header")
+        frame = stream.read(length)
+        if len(frame) != length:
+            raise StreamError("Incomplete JPEG frame")
+        yield frame
 
-        current_hash = frame_hash(frame, hash_size)
-        if last_hash is not None and hamming_distance(last_hash, current_hash) <= distance:
-            continue
 
-        out = slides_dir / f"slide_{len(kept) + 1:03d}.jpg"
-        shutil.copyfile(frame, out)
-        kept.append(out)
-        last_hash = current_hash
+def slide_hash(frame: bytes, size: int, brightness: float, stddev: float) -> int | None:
+    pixels = subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "mjpeg", "-i", "pipe:0",
+        "-vf", f"scale={size}:{size},format=gray",
+        "-frames:v", "1", "-f", "rawvideo", "pipe:1",
+    ], input=frame, stdout=subprocess.PIPE, check=True).stdout
+    if len(pixels) != size * size:
+        raise StreamError("Incomplete grayscale frame")
+    avg = sum(pixels) / len(pixels)
+    if avg >= brightness:
+        variance = sum((pixel - avg) ** 2 for pixel in pixels) / len(pixels)
+        if variance ** 0.5 <= stddev:
+            return None
+    return sum(1 << idx for idx, pixel in enumerate(pixels) if pixel >= avg)
 
+
+def extract_slides(args: argparse.Namespace, dest: Path, *,
+                   stream: BinaryIO | None = None, video: Path | None = None) -> list[Path]:
+    cmd = [
+        "ffmpeg", "-v", "error", "-xerror", "-i", str(video) if video else "pipe:0",
+        "-map", "0:v:0", "-an", "-vf", f"fps=1/{args.sample_interval},scale={args.width}:-2",
+        "-q:v", "2", "-f", "mpjpeg", "pipe:1",
+    ]
+    kept = []
+    last_hash = None
+    with pipe_output(cmd, stream) as output:
+        for frame in jpeg_frames(output):
+            current = slide_hash(frame, args.hash_size, args.blank_brightness, args.blank_stddev)
+            if current is None:
+                continue
+            if last_hash is not None and (last_hash ^ current).bit_count() <= args.dedupe_distance:
+                continue
+            path = dest / f"slide_{len(kept) + 1:03d}.jpg"
+            path.write_bytes(frame)
+            kept.append(path)
+            last_hash = current
     return kept
+
+
+def process_video(args: argparse.Namespace, dest: Path) -> list[Path]:
+    if not args.keep_video:
+        cmd = [
+            "yt-dlp", "--no-playlist", "--abort-on-unavailable-fragments",
+            "-f", f"bv[height<={args.height}]/b[height<={args.height}]/bv/b",
+            "-o", "-", "--", args.url,
+        ]
+        try:
+            with pipe_output(cmd) as stream:
+                return extract_slides(args, dest, stream=stream)
+        except StreamError as exc:
+            print(f"Streaming failed ({exc}). Retrying from a file.", file=sys.stderr)
+            for path in dest.glob("slide_*.jpg"):
+                path.unlink()
+
+    video = download_video(args.url, dest, args.height)
+    slides = extract_slides(args, dest, video=video)
+    if args.keep_video:
+        work = Path(args.out) / "work"
+        work.mkdir(exist_ok=True)
+        video.replace(work / video.name)
+    return slides
 
 
 def jpeg_size(path: Path) -> tuple[int, int]:
@@ -308,26 +256,27 @@ def main() -> int:
     require_tool("ffmpeg")
 
     out_dir = Path(args.out)
-    work_dir = out_dir / "work"
-    raw_dir = work_dir / "raw_frames"
+    if not math.isfinite(args.sample_interval) or args.sample_interval <= 0:
+        parser.error("--sample-interval must be positive and finite")
+    if min(args.width, args.height, args.hash_size) <= 0:
+        parser.error("--width, --height and --hash-size must be positive")
+
     slides_dir = out_dir / "slides"
-    work_dir.mkdir(parents=True, exist_ok=True)
-
-    video = download_video(args.url, work_dir, args.height)
-    extract_candidate_frames(video, raw_dir, args.sample_interval, args.width)
-    slides = dedupe_frames(
-        raw_dir,
-        slides_dir,
-        args.dedupe_distance,
-        args.hash_size,
-        args.blank_brightness,
-        args.blank_stddev,
-    )
     pdf_path = out_dir / "slides_reference.pdf"
-    write_pdf(slides, pdf_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out_dir) as tmp:
+        dest = Path(tmp)
+        slides = process_video(args, dest)
+        write_pdf(slides, dest / pdf_path.name)
 
-    if not args.keep_video:
-        video.unlink(missing_ok=True)
+        slides_dir.mkdir(exist_ok=True)
+        names = {slide.name for slide in slides}
+        for slide in slides:
+            slide.replace(slides_dir / slide.name)
+        for old in slides_dir.glob("slide_*.jpg"):
+            if old.name not in names and old.stem[6:].isdigit():
+                old.unlink()
+        (dest / pdf_path.name).replace(pdf_path)
 
     print()
     print(f"Extracted slides: {len(slides)}")

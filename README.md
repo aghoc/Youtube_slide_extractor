@@ -4,13 +4,13 @@ YouTube에는 컨퍼런스 발표, 세미나, 강의, 제품 데모처럼 발표
 
 YouTube Slide Extractor는 이런 발표 영상에서 슬라이드처럼 보이는 장면을 자동으로 추출하는 작은 Python 도구입니다. 영상을 보면서 스크린샷을 하나씩 찍는 대신, 영상 안의 주요 슬라이드 화면을 찾아 이미지로 저장하고, 발표 자료처럼 넘겨볼 수 있는 PDF로 묶어줍니다.
 
-내부적으로는 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp)로 YouTube 영상을 내려받고, [`ffmpeg`](https://ffmpeg.org/)로 일정 간격의 프레임을 샘플링한 뒤, 빈 화면과 비슷한 중복 프레임을 걸러냅니다. 최종 결과는 번호가 붙은 JPEG 이미지들과 하나의 PDF 파일로 저장됩니다.
+내부적으로는 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp)로 영상 스트림을 받는 동시에 [`ffmpeg`](https://ffmpeg.org/)로 일정 간격의 프레임을 샘플링한 뒤, 빈 화면과 비슷한 중복 프레임을 걸러냅니다. 최종 결과는 번호가 붙은 JPEG 이미지들과 하나의 PDF 파일로 저장됩니다.
 
 발표 자료를 복습하거나, 기술 발표의 다이어그램을 참고하거나, 녹화된 강의/세미나에서 핵심 슬라이드만 빠르게 모아보고 싶을 때 쓰기 좋습니다.
 
 ## 주요 기능
 
-- YouTube 영상 1개 다운로드
+- YouTube 영상 스트리밍 및 자동 재시도
 - `ffmpeg`를 이용한 후보 프레임 추출
 - 빈 화면 및 유사 프레임 제거
 - 추출된 슬라이드를 번호가 붙은 JPEG로 저장
@@ -47,7 +47,7 @@ yt-dlp "https://youtu.be/VIDEO_ID"
 yt-dlp -o "video.%(ext)s" "https://youtu.be/VIDEO_ID"
 ```
 
-이 프로젝트의 추출 스크립트와 비슷하게 720p 이하의 영상/음성을 받아 mp4로 병합하려면 다음처럼 실행할 수 있습니다.
+`--keep-video` 옵션처럼 720p 이하의 영상/음성을 받아 mp4로 병합하려면 다음처럼 실행할 수 있습니다.
 
 ```bash
 yt-dlp \
@@ -104,7 +104,14 @@ output/youtube_slides/
 ```text
 output/youtube_slides/slides_reference.pdf
 output/youtube_slides/slides/
-output/youtube_slides/work/raw_frames/
+```
+
+기본 설정에서는 720p 이하의 영상 전용 스트림을 우선 선택합니다. 사용할 수 있는 형식에 따라 음성이 포함되거나 해상도 제한을 넘을 수 있습니다. 영상 데이터는 끝까지 전송되지만 원본 파일과 후보 이미지 폴더는 만들지 않습니다. 프레임을 하나씩 검사해 채택한 JPEG만 임시 폴더에 쓰고, PDF 생성이 끝나면 결과를 옮깁니다. 이전 버전에서 만든 `work/raw_frames/`는 그대로 둡니다.
+
+스트리밍 중 yt-dlp나 FFmpeg가 실패하면 임시 파일로 영상을 다시 내려받아 한 번 더 시도합니다. 이때는 원본을 저장할 공간이 필요합니다. 원본을 보관하려면 아래처럼 실행하세요. 처음부터 파일로 내려받아 `work/source.*`에 보관합니다.
+
+```bash
+python3 extract_youtube_slides.py --keep-video "https://youtu.be/VIDEO_ID"
 ```
 
 출력 폴더를 직접 지정할 수도 있습니다.
